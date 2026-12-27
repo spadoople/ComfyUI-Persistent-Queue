@@ -13,6 +13,6 @@ try:
     _queue_manager = PersistentQueueManager()
     _queue_manager.initialize()
 except Exception as e:
-    logging.debug(f"ComfyUI-Persistent-Queue initialization failed: {e}")
+    logging.exception("ComfyUI-Persistent-Queue initialization failed: %s", e)
 
 __all__ = ['NODE_CLASS_MAPPINGS', 'NODE_DISPLAY_NAME_MAPPINGS', 'WEB_DIRECTORY']

@@ -6,6 +6,13 @@ from typing import List, Optional, Dict, Any
 
 import folder_paths
 
+class ClosingConnection(sqlite3.Connection):
+    def __exit__(self, exc_type, exc_value, traceback):
+        try:
+            return super().__exit__(exc_type, exc_value, traceback)
+        finally:
+            self.close()
+
 class QueueDatabase:
     def __init__(self, db_path: Optional[str] = None):
         # Default to ComfyUI user directory to ensure write permissions and persistence across updates
@@ -18,7 +25,7 @@ class QueueDatabase:
         self._backfilled_once = False
     
     def _get_conn(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, factory=ClosingConnection)
         conn.row_factory = sqlite3.Row
         # Improve concurrency and durability for multi-threaded usage
         conn.execute("PRAGMA journal_mode=WAL;")
@@ -88,7 +95,60 @@ class QueueDatabase:
                 conn.execute('CREATE INDEX IF NOT EXISTS idx_history_thumbs_history_id ON history_thumbs(history_id)')
             except Exception:
                 pass
-            # No schema migrations for now; keep it simple
+            existing = {row['name'] for row in conn.execute('PRAGMA table_info(queue_items)')}
+            for name, definition in [('queue_number', 'REAL'), ('extra_data', 'TEXT'), ('outputs_to_execute', 'TEXT'),
+                                     ('original_workflow', 'TEXT'), ('details', 'TEXT'), ('snapshots', 'TEXT'),
+                                     ('has_sensitive', 'INTEGER DEFAULT 0'), ('display_name', 'TEXT')]:
+                if name not in existing:
+                    conn.execute(f'ALTER TABLE queue_items ADD COLUMN {name} {definition}')
+            history_existing = {row['name'] for row in conn.execute('PRAGMA table_info(job_history)')}
+            for name in ('details', 'extra_data'):
+                if name not in history_existing:
+                    conn.execute(f'ALTER TABLE job_history ADD COLUMN {name} TEXT')
+            conn.execute('CREATE TABLE IF NOT EXISTS queue_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+
+    def get_setting(self, key: str, default=None):
+        with self._get_conn() as conn:
+            row = conn.execute('SELECT value FROM queue_settings WHERE key = ?', (key,)).fetchone()
+            return json.loads(row['value']) if row else default
+
+    def set_setting(self, key: str, value) -> None:
+        with self._get_conn() as conn:
+            conn.execute('INSERT OR REPLACE INTO queue_settings (key, value) VALUES (?, ?)', (key, json.dumps(value)))
+
+    def record_accepted(self, item, original=None, details=None, snapshots=None) -> None:
+        number, prompt_id, prompt, extra_data, outputs = item[:5]
+        with self._get_conn() as conn:
+            conn.execute('''INSERT INTO queue_items
+                (prompt_id, workflow, priority, status, created_at, queue_number, extra_data, outputs_to_execute, original_workflow, details, snapshots, has_sensitive)
+                VALUES (?, ?, 0, 'pending', ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(prompt_id) DO UPDATE SET workflow=excluded.workflow,
+                status='pending', error=NULL,
+                queue_number=excluded.queue_number, extra_data=excluded.extra_data,
+                outputs_to_execute=excluded.outputs_to_execute,
+                original_workflow=COALESCE(excluded.original_workflow, queue_items.original_workflow),
+                details=COALESCE(excluded.details, queue_items.details),
+                snapshots=COALESCE(excluded.snapshots, queue_items.snapshots),
+                has_sensitive=MAX(queue_items.has_sensitive, excluded.has_sensitive)''',
+                (str(prompt_id), json.dumps(prompt), datetime.now(), number,
+                 json.dumps(extra_data), json.dumps(outputs), json.dumps(original) if original is not None else None,
+                 json.dumps(details) if details is not None else None, json.dumps(snapshots) if snapshots is not None else None,
+                 int(len(item) > 5 and bool(item[5]))))
+
+    def mark_stale_running_interrupted(self) -> int:
+        with self._get_conn() as conn:
+            cursor = conn.execute("UPDATE queue_items SET status='interrupted', error=? WHERE status='running'",
+                                  ('ComfyUI stopped while this job was running',))
+            return cursor.rowcount
+
+    def list_interrupted(self):
+        with self._get_conn() as conn:
+            return [dict(row) for row in conn.execute("SELECT * FROM queue_items WHERE status='interrupted' ORDER BY created_at DESC")]
+
+    def save_queue_order(self, items) -> None:
+        with self._get_conn() as conn:
+            conn.executemany('UPDATE queue_items SET queue_number=? WHERE prompt_id=?',
+                             [(item[0], str(item[1])) for item in items])
     
     def add_job(self, prompt_id: str, workflow: dict, priority: int = 0) -> None:
         """Add a job to the persistent queue"""
@@ -120,7 +180,7 @@ class QueueDatabase:
                 '''
                 SELECT * FROM queue_items 
                 WHERE status = 'pending'
-                ORDER BY priority DESC, created_at ASC
+                ORDER BY CASE WHEN queue_number IS NULL THEN 1 ELSE 0 END, queue_number ASC, priority DESC, created_at ASC
                 '''
             )
             return [dict(row) for row in cursor.fetchall()]
@@ -137,7 +197,7 @@ class QueueDatabase:
                     ''',
                     (status, datetime.now(), prompt_id),
                 )
-            elif status in ('completed', 'failed', 'interrupted'):
+            elif status in ('completed', 'failed', 'interrupted', 'cancelled'):
                 conn.execute(
                     '''
                     UPDATE queue_items 
@@ -154,31 +214,10 @@ class QueueDatabase:
             conn.commit()
 
     def update_job_name(self, prompt_id: str, new_name: str) -> bool:
-        """Update the human-friendly name in the stored workflow JSON.
-
-        Attempts to set either workflow.name (nested) or top-level name, depending on structure.
-        Returns True on success, False if no such job.
-        """
         with self._get_conn() as conn:
-            cur = conn.execute('SELECT workflow FROM queue_items WHERE prompt_id = ? LIMIT 1', (prompt_id,))
-            row = cur.fetchone()
-            if not row:
-                return False
-            wf_text = row['workflow']
-            try:
-                wf = json.loads(wf_text) if isinstance(wf_text, str) else (wf_text or {})
-            except Exception:
-                wf = {}
-            # Prefer nested workflow.name if object contains a workflow field
-            if isinstance(wf, dict):
-                if isinstance(wf.get('workflow'), dict):
-                    wf['workflow']['name'] = str(new_name)
-                else:
-                    wf['name'] = str(new_name)
-            updated = json.dumps(wf) if wf is not None else None
-            conn.execute('UPDATE queue_items SET workflow = ? WHERE prompt_id = ?', (updated, prompt_id))
-            conn.commit()
-            return True
+            result = conn.execute('UPDATE queue_items SET display_name = ? WHERE prompt_id = ?',
+                                  (str(new_name), prompt_id))
+            return result.rowcount > 0
 
     def add_history(
         self,
@@ -187,6 +226,8 @@ class QueueDatabase:
         outputs: Optional[dict],
         status: str,
         duration_seconds: Optional[float] = None,
+        details: Optional[dict] = None,
+        extra_data: Optional[dict] = None,
     ) -> int:
         with self._get_conn() as conn:
             # Prefer accurate timestamps from queue_items when available
@@ -233,8 +274,8 @@ class QueueDatabase:
 
             cur = conn.execute(
                 '''
-                INSERT INTO job_history (prompt_id, workflow, outputs, duration_seconds, created_at, completed_at, status)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO job_history (prompt_id, workflow, outputs, duration_seconds, created_at, completed_at, status, details, extra_data)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ''',
                 (
                     prompt_id,
@@ -244,6 +285,8 @@ class QueueDatabase:
                     created_at,
                     completed_at,
                     status,
+                    json.dumps(details) if details is not None else None,
+                    json.dumps(extra_data) if extra_data is not None else None,
                 ),
             )
             conn.commit()
@@ -297,6 +340,16 @@ class QueueDatabase:
                 'SELECT * FROM job_history ORDER BY id DESC LIMIT ?', (limit,)
             )
             return [dict(row) for row in cur.fetchall()]
+
+    def get_history(self, history_id: int):
+        with self._get_conn() as conn:
+            row = conn.execute('SELECT * FROM job_history WHERE id=?', (history_id,)).fetchone()
+            return dict(row) if row else None
+
+    def delete_history(self, history_id: int) -> bool:
+        with self._get_conn() as conn:
+            conn.execute('DELETE FROM history_thumbs WHERE history_id=?', (history_id,))
+            return conn.execute('DELETE FROM job_history WHERE id=?', (history_id,)).rowcount > 0
 
     def list_history_paginated(
         self,
@@ -356,8 +409,8 @@ class QueueDatabase:
 
         if q:
             like = f"%{q}%"
-            where_clauses.append("(prompt_id LIKE ? OR (workflow IS NOT NULL AND workflow LIKE ?) OR (outputs IS NOT NULL AND outputs LIKE ?))")
-            params.extend([like, like, like])
+            where_clauses.append("(prompt_id LIKE ? OR workflow LIKE ? OR outputs LIKE ? OR details LIKE ? OR extra_data LIKE ?)")
+            params.extend([like, like, like, like, like])
 
         # Preserve filter-only clauses/params for total count BEFORE adding keyset cursor params
         filter_only_clauses = list(where_clauses)

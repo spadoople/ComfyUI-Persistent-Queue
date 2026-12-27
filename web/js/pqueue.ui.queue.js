@@ -10,6 +10,40 @@
 
     // Metrics card removed; metrics now live within the toolbar summary.
 
+    UI.renderHeld = function renderHeld() {
+        const section = UI.el('section', {class:'pqueue-card'});
+        section.appendChild(UI.el('h3', {text:'Interrupted jobs held for review'}));
+        const body = UI.el('div');
+        state.dom.heldBody = body;
+        section.appendChild(body);
+        return section;
+    };
+    UI.updateHeldSection = function updateHeldSection() {
+        const body = state.dom.heldBody;
+        if (!body) return;
+        body.replaceChildren();
+        const held = state.held || [];
+        body.parentElement.style.display = held.length ? '' : 'none';
+        for (const row of held) {
+            const item = UI.el('article', {class:'pqueue-row'});
+            item.appendChild(UI.el('strong', {text:UI.deriveWorkflowLabel(null, row)}));
+            item.appendChild(UI.el('div', {text:row.error || 'Interrupted during restart'}));
+            item.appendChild(UI.jobDetails(row.details, `held:${row.prompt_id}`));
+            item.appendChild(UI.button({text:'Retry', onClick:async () => {
+                const response = await fetch('/api/pqueue/held/retry', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({prompt_id:row.prompt_id})});
+                const result = await response.json();
+                if (!response.ok) window.alert(`Could not retry: ${JSON.stringify(result.error)}`);
+                await window.refresh({force:true});
+            }}));
+            item.appendChild(UI.button({text:'Remove', onClick:async () => {
+                if (!window.confirm('Remove this held job?')) return;
+                await API.del([row.prompt_id]);
+                await window.refresh({force:true});
+            }}));
+            body.appendChild(item);
+        }
+    };
+
     UI.renderRunning = function renderRunning() {
         const rows = [];
         if (!state.queue_running.length) {
@@ -180,7 +214,7 @@
         return wrap;
     };
 
-    UI.pendingRow = function pendingRow(item) {
+    UI.pendingRow = function pendingRow(item, index = 0) {
         if (!Array.isArray(item)) return null;
         const pid = String(item[1] ?? "");
         const db = state.dbIndex.get(pid) || {};
@@ -236,7 +270,7 @@
             await finishEdit(e.currentTarget, true);
         });
         const line1 = UI.el("div", { class: "pqueue-pcard__line1" }, [
-            UI.el("div", { class: "pqueue-pcard__l1-left" }, [checkbox, primaryLabel]),
+            UI.el("div", { class: "pqueue-pcard__l1-left" }, [checkbox, UI.el('span', {class: 'pqueue-chip', text: `#${index + 1}`}), primaryLabel]),
             UI.el("div", { class: "pqueue-pcard__l1-right" }, [UI.el("span", { class: "pqueue-muted", text: db.created_at ? Format.relative(db.created_at) : "—" })])
         ]);
 
@@ -258,6 +292,17 @@
         moveBottomBtn.dataset.id = pid;
 
         const actionsWrap = UI.el("div", { class: "pqueue-actions-group" }, [deleteBtn, moveTopBtn, moveBottomBtn]);
+        const priority = UI.el('select', {'aria-label': 'Job priority', title: 'Higher priority runs sooner'});
+        for (let value = 0; value <= 9; value++) priority.appendChild(UI.el('option', {value: String(value), text: `Priority ${value}`}));
+        priority.value = String(Math.max(0, Math.min(9, Number(db.priority) || 0)));
+        priority.addEventListener('click', e => e.stopPropagation());
+        priority.addEventListener('change', async e => {
+            e.stopPropagation();
+            const response = await API.setPriority(pid, Number(priority.value));
+            if (!response.ok) window.alert('Could not change job priority.');
+            await window.refresh({force:true});
+        });
+        actionsWrap.prepend(priority);
 
         const line2 = UI.el("div", { class: "pqueue-pcard__line2" }, [
             UI.el("span", { class: "pqueue-muted", text: estimateLabel }),
@@ -277,6 +322,10 @@
         row.appendChild(line1);
         row.appendChild(line2);
         row.appendChild(statusLine);
+        const info = UI.parseJobDetails(db.details);
+        const reference = (info.references || []).find(r => r.thumbnail);
+        if (reference) row.appendChild(UI.el('img', {class: 'pqueue-reference-thumb', src: reference.thumbnail, alt: reference.path || 'Reference image'}));
+        row.appendChild(UI.jobDetails(db.details, `queue:${pid}`));
 
         row.dataset.search = [state.workflowNameCache.get(pid) || "", db.status, db.error, db.created_at].filter(Boolean).join(" ").toLowerCase();
         return row;

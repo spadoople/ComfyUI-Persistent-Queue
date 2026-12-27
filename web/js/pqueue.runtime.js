@@ -12,10 +12,12 @@
         state.isRefreshing = true;
         UI.updateToolbarStatus();
         try {
+            const historyParams = {...(state.historyPaging?.params || { sort_by: 'id', sort_dir: 'desc', limit: 60 })};
             const [queue, paged] = await Promise.all([
                 API.getQueue(),
-                API.getHistoryPaginated(state.historyPaging?.params || { sort_by: "id", sort_dir: "desc", limit: 60 })
+                API.getHistoryPaginated(historyParams)
             ]);
+            if (JSON.stringify(historyParams) !== JSON.stringify(state.historyPaging?.params || {})) return;
             state.paused = !!queue.paused;
             const dedupByPid = (arr) => {
                 try {
@@ -33,6 +35,7 @@
             state.queue_running = dedupByPid(queue.queue_running || []);
             state.queue_pending = queue.queue_pending || [];
             state.db_pending = queue.db_pending || [];
+            state.held = queue.held || [];
             // Server no longer sends normalized progress; keep existing values until sockets update
             state.running_progress = state.running_progress || {};
             // Store previous sampler counts to detect changes

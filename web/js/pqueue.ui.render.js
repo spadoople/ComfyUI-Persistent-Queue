@@ -6,6 +6,46 @@
     const Events = (window.PQueue && window.PQueue.Events) || window.Events;
     const Format = (window.PQueue && window.PQueue.Format) || window.Format;
 
+    UI.renderResources = function renderResources() {
+        const panel = UI.el('details', {class:'pqueue-card'});
+        panel.appendChild(UI.el('summary', {text:'Resources and memory'}));
+        const stats = UI.el('div', {class:'pqueue-muted', text:'Open to view usage'});
+        panel.appendChild(stats);
+        const actions = UI.el('div', {class:'pqueue-history-actions'});
+        for (const [mode, label] of [['vram','Clear VRAM'], ['ram','Clear RAM'], ['both','Clear both']]) {
+            actions.appendChild(UI.button({text:label, onClick:async () => {
+                if (!window.confirm(`${label}? ComfyUI will apply this between jobs.`)) return;
+                try {
+                    const r = await fetch('/api/pqueue/memory', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({mode})});
+                    if (!r.ok) throw new Error('Request failed');
+                    stats.textContent = 'Memory request sent to the worker.';
+                } catch (e) { stats.textContent = `Memory request failed: ${e.message}`; }
+            }}));
+        }
+        panel.appendChild(actions);
+        const update = async () => {
+            if (!panel.open || !panel.isConnected) return;
+            try {
+                const r = await fetch('/system_stats');
+                if (!r.ok) throw new Error('Statistics unavailable');
+                const data = await r.json();
+                const gib = n => (Number(n) / 1073741824).toFixed(1);
+                const lines = [`RAM ${gib(data.system.ram_total - data.system.ram_free)} / ${gib(data.system.ram_total)} GiB`];
+                for (const d of data.devices || []) if (d.type !== 'cpu') lines.push(`${d.name}: ${gib(d.vram_total - d.vram_free)} / ${gib(d.vram_total)} GiB VRAM`);
+                stats.textContent = lines.join(' · ');
+            } catch (e) { stats.textContent = e.message; }
+        };
+        let timer;
+        panel.addEventListener('toggle', () => {
+            clearInterval(timer);
+            if (panel.open) {
+                update();
+                timer = setInterval(() => { if (!panel.isConnected) clearInterval(timer); else update(); }, 5000);
+            }
+        });
+        return panel;
+    };
+
     UI.render = function render() {
         if (!state.container) return;
         UI.ensureAssets();
@@ -49,7 +89,9 @@
         dom.root = root;
         
         const sections = UI.el("div", { class: "pqueue-sections" });
+        sections.appendChild(UI.renderResources());
         sections.appendChild(UI.renderRunning());
+        sections.appendChild(UI.renderHeld());
         sections.appendChild(UI.renderPending());
         sections.appendChild(UI.renderHistory());
         root.appendChild(sections);
@@ -91,6 +133,7 @@
             UI.updateToolbarControls();
             try { if (typeof UI.updateToolbarSummary === 'function') UI.updateToolbarSummary(); } catch (err) { /* noop */ }
             UI.updateRunningSection();
+            UI.updateHeldSection();
             UI.updatePendingSection();
             UI.reconcileHistoryFromState();
             UI.updateHistorySubtitle();

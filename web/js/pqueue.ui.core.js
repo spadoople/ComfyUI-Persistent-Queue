@@ -347,6 +347,7 @@
 
     UI.deriveWorkflowLabel = function deriveWorkflowLabel(item, dbRow) {
         try {
+            if (typeof dbRow?.display_name === 'string' && dbRow.display_name.trim()) return dbRow.display_name.trim();
             const prompt = item?.[2];
             if (prompt && typeof prompt === "object") {
                 const name = prompt?.workflow?.name || prompt?.workflow?.title || prompt?.name;
@@ -359,6 +360,11 @@
                     if (typeof name === "string" && name.trim()) return name.trim();
                 } catch (err) { /* ignore */ }
             }
+            if (typeof item?.[3]?.pqueue_workflow_name === 'string' && item[3].pqueue_workflow_name.trim()) return item[3].pqueue_workflow_name.trim();
+            if (dbRow?.extra_data) {
+                const extra = typeof dbRow.extra_data === 'string' ? JSON.parse(dbRow.extra_data) : dbRow.extra_data;
+                if (extra?.pqueue_workflow_name) return extra.pqueue_workflow_name;
+            }
         } catch (err) { /* ignore */ }
         return "Untitled workflow";
     };
@@ -370,6 +376,43 @@
             state.workflowNameCache.set(pid, label);
         }
         return UI.el("span", { class: "pqueue-row__label", text: label });
+    };
+
+    UI.parseJobDetails = function parseJobDetails(value) {
+        try { return typeof value === 'string' ? JSON.parse(value) : (value || {}); }
+        catch (_) { return {}; }
+    };
+
+    UI.jobDetails = function jobDetails(value, key) {
+        const info = UI.parseJobDetails(value);
+        state.expandedJobs ||= new Set();
+        const panel = UI.el('details', {class: 'pqueue-job-details'});
+        panel.open = state.expandedJobs.has(key);
+        panel.addEventListener('toggle', () => panel.open ? state.expandedJobs.add(key) : state.expandedJobs.delete(key));
+        panel.addEventListener('click', e => e.stopPropagation());
+        panel.appendChild(UI.el('summary', {text: 'Details'}));
+        const add = (label, text) => {
+            const line = UI.el('div', {class: 'pqueue-job-detail'});
+            line.appendChild(UI.el('strong', {text: label + ': '}));
+            line.appendChild(UI.el('span', {text: text || 'Unavailable'}));
+            panel.appendChild(line);
+        };
+        add('Configured prompt', (info.prompts || []).map(p => p.value).join('\n\n'));
+        add('Model', (info.models || []).join(', '));
+        add('LoRAs', (info.loras || []).map(l => `${l.name} (${l.strength ?? 'unknown strength'})`).join(', '));
+        add('Seed', (info.seeds || []).map(s => s.random ? 'Random (chosen when run)' : String(s.value)).join(', '));
+        add('References', (info.references || []).map(r => r.path).join(', '));
+        if (info.actual_prompt) add('Actual prompt', info.actual_prompt);
+        if (info.actual_seed != null) add('Actual seed', String(info.actual_seed));
+        if (info.actual_loras) add('Actual LoRAs', Array.isArray(info.actual_loras) ? info.actual_loras.join(', ') : JSON.stringify(info.actual_loras));
+        for (const entry of info.resolved || []) {
+            const actual = entry.generation_info || {};
+            add('Actual prompt', actual.positive_prompt);
+            add('Actual seed', actual.seed_used == null ? null : String(actual.seed_used));
+            add('Actual LoRAs', actual.applied_loras);
+        }
+        for (const warning of info.warnings || []) add('Warning', warning);
+        return panel;
     };
 
     window.PQueue = window.PQueue || {};

@@ -16,6 +16,7 @@ import folder_paths
 from .thumbnail_service import ThumbnailService
 from .queue_hook_manager import QueueHookManager
 from .routes_helper import RoutesHelper
+from .job_details import describe_prompt, snapshot_references, remove_snapshots, resolved_details, reference_warnings
 
 
 class PersistentQueueManager:
@@ -24,8 +25,10 @@ class PersistentQueueManager:
     def __init__(self):
         self.db: QueueDatabase = QueueDatabase()
         self.thumbs: ThumbnailService = ThumbnailService(max_size=128, quality=60)
-        # Default to paused state on startup for safety - user can resume when ready
+        # Stay paused until recovery finishes, then restore the saved user choice.
         self.paused: bool = True
+        self._startup_paused = self.db.get_setting('paused', True)
+        self._recovering = True
         self.current_job: Optional[Any] = None
         self._installed: bool = False
         self._hooks: Optional[QueueHookManager] = None
@@ -52,6 +55,8 @@ class PersistentQueueManager:
             is_paused_fn=lambda: self.paused,
             on_job_started=lambda prompt_id: self._on_job_started(prompt_id),
             on_task_done=self._on_task_done_persist,
+            on_job_accepted=self._on_job_accepted,
+            on_job_removed=self._on_job_removed,
             should_run_when_paused=self._is_prompt_allowed_while_paused,
         )
         self._hooks.install()
@@ -63,6 +68,7 @@ class PersistentQueueManager:
         except Exception as e:
             logging.debug(f"PersistentQueue add routes failed: {e}")
 
+        self.db.mark_stale_running_interrupted()
         # Restore pending jobs on startup
         self._schedule_restore_pending_jobs()
 
@@ -78,12 +84,35 @@ class PersistentQueueManager:
             args: Tuple of (q_self, item_id, history_result, status) from task_done wrapper.
         """
         try:
-            q_self, item_id, history_result, status = args
+            q_self, item_id, history_result, status, runtime_item = args
             item = q_self.currently_running.get(item_id)
             if item is None:
                 return
             prompt_id = item[1]
             prompt = item[2]
+            db_row = self.db.get_job(prompt_id) or {}
+            original = json.loads(db_row['original_workflow']) if db_row.get('original_workflow') else prompt
+            details = json.loads(db_row['details']) if db_row.get('details') else describe_prompt(original)
+            details['resolved'] = resolved_details(history_result.get('outputs', {}))
+            output_nodes = history_result.get('outputs', {})
+            for node_id, node in original.items():
+                if (isinstance(node, dict) and node.get('class_type') == 'SOSIdentityEditStudio'
+                        and str(node_id) in output_nodes and isinstance(node.get('inputs', {}).get('seed'), int)):
+                    details['actual_seed'] = node['inputs']['seed']
+            runtime_extra = runtime_item[3] if runtime_item else item[3]
+            pnginfo = runtime_extra.get('extra_pnginfo', {}) if isinstance(runtime_extra, dict) else {}
+            if isinstance(pnginfo, dict):
+                details['actual_prompt'] = pnginfo.get('resolved_prompt')
+                details['actual_loras'] = pnginfo.get('so_loader_core_applied_loras')
+                details['actual_generation'] = pnginfo.get('so_generation_info')
+            stored_prompt = json.loads(db_row['workflow']) if db_row.get('workflow') else {}
+            renamed = stored_prompt.get('name') if isinstance(stored_prompt, dict) else None
+            if renamed and isinstance(runtime_extra, dict):
+                runtime_extra = dict(runtime_extra)
+                runtime_extra['pqueue_workflow_name'] = renamed
+            if db_row.get('display_name') and isinstance(runtime_extra, dict):
+                runtime_extra = dict(runtime_extra)
+                runtime_extra['pqueue_workflow_name'] = db_row['display_name']
             status_str = status.status_str if status is not None else 'success'
             completed = (status.completed if status is not None else True)
             cancelled = isinstance(status_str, str) and status_str.lower() in ('cancelled', 'canceled', 'interrupted', 'cancel')
@@ -92,37 +121,14 @@ class PersistentQueueManager:
                 new_state = 'interrupted' if cancelled else 'failed'
             # Persist history and thumbnails BEFORE notifying original logic, to avoid UI race
             self.db.update_job_status(prompt_id, new_state, error=None if completed else status_str)
-            # Ensure any user-provided rename is reflected in the workflow stored to history
-            try:
-                if isinstance(prompt, dict):
-                    # If DB has a more recent renamed workflow JSON, prefer its name field(s)
-                    db_row = self.db.get_job(prompt_id)
-                    if db_row and db_row.get('workflow'):
-                        try:
-                            db_wf = json.loads(db_row['workflow']) if isinstance(db_row['workflow'], str) else db_row['workflow']
-                        except Exception:
-                            db_wf = None
-                        if isinstance(db_wf, dict):
-                            def _extract_name(wf):
-                                try:
-                                    return (wf.get('workflow') or {}).get('name') or wf.get('name')
-                                except Exception:
-                                    return None
-                            db_name = _extract_name(db_wf)
-                            if isinstance(db_name, str) and db_name.strip():
-                                if isinstance(prompt.get('workflow'), dict):
-                                    prompt['workflow']['name'] = db_name.strip()
-                                else:
-                                    prompt['name'] = db_name.strip()
-            except Exception:
-                pass
-
             history_id = self.db.add_history(
                 prompt_id=prompt_id,
-                workflow=prompt,
+                workflow=original,
                 outputs=history_result.get('outputs', {}),
                 status=status_str,
                 duration_seconds=None,
+                details=details,
+                extra_data=runtime_extra,
             )
             try:
                 workflow_json = json.dumps(prompt) if isinstance(prompt, (dict, list)) else str(prompt)
@@ -136,11 +142,12 @@ class PersistentQueueManager:
                     self.db.save_history_thumbnails(history_id, thumbs)
             except Exception as te:
                 logging.debug(f"PersistentQueue: failed to save thumbnails: {te}")
+            remove_snapshots(json.loads(db_row['snapshots']) if db_row.get('snapshots') else [])
         except Exception as e:
             logging.debug(f"PersistentQueue _on_task_done_persist failed: {e}")
         # After persisting, if we are in run-selected mode, update remaining set
         try:
-            q_self, item_id, history_result, status = args
+            q_self, item_id, history_result, status, _runtime_item = args
             item = q_self.currently_running.get(item_id)
             if item is not None:
                 pid = str(item[1])
@@ -164,62 +171,44 @@ class PersistentQueueManager:
                 
         except Exception as e:
             logging.debug(f"PersistentQueue _on_job_started failed: {e}")
+
+    def _on_job_accepted(self, item):
+        existing = self.db.get_job(str(item[1]))
+        if existing and (self._recovering or (existing.get('snapshots') and json.loads(existing['workflow']) == item[2])):
+            self.db.record_accepted(item)
+            return item
+        original = item[2]
+        graph, details, files = snapshot_references(original, str(item[1]))
+        updated = (*item[:2], graph, *item[3:])
+        try:
+            self.db.record_accepted(updated, original, details, files)
+        except Exception:
+            remove_snapshots(files)
+            raise
+        return updated
+
+    def _on_job_removed(self, prompt_id):
+        row = self.db.get_job(prompt_id)
+        if row and row.get('snapshots'):
+            remove_snapshots(json.loads(row['snapshots']))
+        self.db.update_job_status(prompt_id, 'cancelled')
     
     def _on_prompt(self, json_data: Dict[str, Any]) -> Dict[str, Any]:
-        try:
-            if "prompt" in json_data:
-                prompt = json_data["prompt"]
-                prompt_id = str(json_data.get("prompt_id")) if json_data.get("prompt_id") else None
-                if prompt_id is None:
-                    import uuid
-                    prompt_id = uuid.uuid4().hex
-                    json_data["prompt_id"] = prompt_id
-                # Reset any cached progress/sampler state for this prompt id (new run)
-                try:
-                    if hasattr(self, '_progress_accum') and isinstance(self._progress_accum, dict):
-                        self._progress_accum.pop(str(prompt_id), None)
-                    if hasattr(self, '_progress_last_raw') and isinstance(self._progress_last_raw, dict):
-                        self._progress_last_raw.pop(str(prompt_id), None)
-                    if hasattr(self, '_samplers_total') and isinstance(self._samplers_total, dict):
-                        self._samplers_total.pop(str(prompt_id), None)
-                except Exception:
-                    pass
-                # Optional: extract suggested name from extra_data
-                try:
-                    extra = json_data.get('extra_data') or {}
-                    name_hint = None
-                    if isinstance(extra, dict):
-                        name_hint = extra.get('pqueue_workflow_name')
-                    # Build a persistence-only copy with the name; DO NOT mutate json_data['prompt']
-                    persist_prompt = prompt
-                    if isinstance(name_hint, str) and name_hint.strip() and isinstance(prompt, dict):
-                        if isinstance(prompt.get('workflow'), dict):
-                            persist_prompt = dict(prompt)
-                            wf = dict(persist_prompt['workflow'])
-                            wf['name'] = name_hint.strip()
-                            persist_prompt['workflow'] = wf
-                        else:
-                            persist_prompt = dict(prompt)
-                            persist_prompt['name'] = name_hint.strip()
-                    else:
-                        persist_prompt = prompt
-                except Exception:
-                    persist_prompt = prompt
-
-                # Priority scaffold (0 default)
-                priority = 0
-                self.db.add_job(prompt_id, persist_prompt, priority=priority)
-        except Exception as e:
-            logging.debug(f"PersistentQueue on_prompt persist failed: {e}")
+        # ComfyUI validates this canonical ID; persist only after validation, in queue.put.
+        if "prompt" in json_data and not json_data.get("prompt_id"):
+            import uuid
+            json_data["prompt_id"] = str(uuid.uuid4())
         return json_data
-    
+
     def pause_queue(self):
         """Pause queue execution"""
         self.paused = True
+        self.db.set_setting('paused', True)
     
     def resume_queue(self):
         """Resume queue execution"""
         self.paused = False
+        self.db.set_setting('paused', False)
     
     def reorder_job(self, prompt_id: str, new_priority: int):
         """Change job priority"""
@@ -245,6 +234,10 @@ class PersistentQueueManager:
         for job in pending_jobs:
             try:
                 prompt_id = job["prompt_id"]
+                if job.get('has_sensitive'):
+                    self.db.update_job_status(prompt_id, 'interrupted', error='Sensitive runtime inputs are not stored; review and resubmit this job.')
+                    failed_restores.append((prompt_id, 'Sensitive runtime inputs require resubmission'))
+                    continue
                 workflow_json = job["workflow"]
                 prompt = json.loads(workflow_json) if isinstance(workflow_json, str) else workflow_json
                 # Robust normalization: clean extraneous keys and extract inner workflow if present
@@ -256,10 +249,14 @@ class PersistentQueueManager:
                         prompt = inner
                 valid, err, outputs_to_execute, node_errors = await execution.validate_prompt(prompt_id, prompt, None)
                 if valid:
-                    number = server_instance.number
-                    server_instance.number += 1
-                    extra_data = {}
-                    server_instance.prompt_queue.put((number, prompt_id, prompt, extra_data, outputs_to_execute))
+                    number = job.get('queue_number')
+                    if number is None:
+                        number = server_instance.number
+                        server_instance.number += 1
+                    else:
+                        server_instance.number = max(server_instance.number, int(number) + 1)
+                    extra_data = json.loads(job['extra_data']) if job.get('extra_data') else {}
+                    server_instance.prompt_queue.put((number, prompt_id, prompt, extra_data, outputs_to_execute, {}))
                     restored_count += 1
                     logging.info(f"PersistentQueue: Successfully restored job {prompt_id} to queue")
                 else:
@@ -277,6 +274,8 @@ class PersistentQueueManager:
             logging.warning(f"PersistentQueue: {len(failed_restores)} jobs failed to restore: {failed_restores}")
         if len(pending_jobs) == 0:
             logging.info("PersistentQueue: No pending jobs to restore on startup")
+        self._recovering = False
+        self.paused = self._startup_paused
 
     # API Routes
     async def _api_get_pqueue(self, request: web.Request) -> web.Response:
@@ -334,8 +333,10 @@ class PersistentQueueManager:
         return web.json_response({
             "paused": self.paused,
             "db_pending": self.db.get_pending_jobs(),
-            "queue_running": running,
-            "queue_pending": queued_sorted,
+            "held": self.db.list_interrupted(),
+            # ComfyUI stores sensitive inputs in element 5; never expose them via this API.
+            "queue_running": [item[:5] + item[6:] for item in running],
+            "queue_pending": [item[:5] + item[6:] for item in queued_sorted],
             "running_progress": progress_map,
             "sampler_count_by_id": sampler_count_by_id,
             # Provide DB rows for ALL visible queue items (pending + running) so UI
@@ -535,7 +536,134 @@ class PersistentQueueManager:
         )
         return web.json_response(result)
 
+    async def _api_delete_history(self, request: web.Request) -> web.Response:
+        history_id = int(request.match_info['history_id'])
+        return web.json_response({'ok': self.db.delete_history(history_id)})
+
+    async def _api_rerun_history(self, request: web.Request) -> web.Response:
+        import copy
+        import uuid
+        import execution
+        from server import PromptServer
+        row = self.db.get_history(int(request.match_info['history_id']))
+        if not row:
+            return web.json_response({'error': 'History entry not found'}, status=404)
+        body = await request.json()
+        mode = body.get('mode', 'fresh')
+        if mode not in ('fresh', 'actual'):
+            return web.json_response({'error': 'Invalid rerun mode'}, status=400)
+        try:
+            graph = json.loads(row['workflow']) if row.get('workflow') else None
+            if not isinstance(graph, dict):
+                return web.json_response({'error': 'The original executable workflow is unavailable'}, status=400)
+            graph = copy.deepcopy(graph)
+            graph.pop('name', None)
+            details = json.loads(row['details']) if row.get('details') else {}
+            warnings = []
+            if mode == 'actual':
+                resolved = details.get('resolved') or []
+                actual_prompt = details.get('actual_prompt')
+                identity_nodes = [n for n in graph.values() if isinstance(n, dict) and n.get('class_type') == 'SOSIdentityEditStudio']
+                if identity_nodes and actual_prompt:
+                    for node in identity_nodes:
+                        node['inputs']['prompt_text'] = actual_prompt
+                elif identity_nodes:
+                    warnings.append('Actual resolved prompt was not captured for Identity Studio.')
+                if not resolved and not identity_nodes:
+                    warnings.append('Actual resolved prompt and seed were not captured for this job.')
+                for entry in resolved:
+                    info = entry.get('generation_info') or {}
+                    node = graph.get(str(entry.get('node'))) or {}
+                    if node.get('class_type') != 'SOGenerationPipelineStudio':
+                        warnings.append('Cannot apply the captured values to this node automatically.')
+                        continue
+                    inputs = node.get('inputs') or {}
+                    if info.get('seed_used') is not None:
+                        inputs['seed_value'] = info['seed_used']
+                        inputs['seed_source'] = 'Local'
+                    else:
+                        warnings.append('Actual seed was not captured.')
+                    if info.get('positive_prompt') and not isinstance(inputs.get('positive_conditioning'), list):
+                        inputs['positive_text'] = info['positive_prompt']
+                    else:
+                        warnings.append('Actual prompt cannot be applied automatically.')
+                loaders = [n for n in graph.values() if isinstance(n, dict) and n.get('class_type') == 'SOLoaderCoreEngineStudio']
+                actual_loras = details.get('actual_loras')
+                if len(loaders) == 1 and isinstance(actual_loras, list) and not loaders[0]['inputs'].get('merge_recipe_override'):
+                    try:
+                        stack = []
+                        for entry in actual_loras:
+                            name, weight = entry.rsplit('@', 1)
+                            stack.append({'on': True, 'lora': name, 'strength': float(weight)})
+                        loaders[0]['inputs']['main_enabled'] = False
+                        loaders[0]['inputs']['secondary_lora_stack'] = json.dumps(stack)
+                    except (AttributeError, ValueError):
+                        warnings.append('Captured LoRAs could not be restored automatically.')
+                elif loaders:
+                    warnings.append('The actual LoRA selection could not be restored automatically.')
+                warnings.append('Model files, external settings, and references may have changed; an identical image is not guaranteed.')
+            warnings.extend(reference_warnings(details, graph))
+            if body.get('preview') or (warnings and not body.get('confirm_incomplete')):
+                return web.json_response({'ok': True, 'warnings': warnings, 'needs_confirmation': bool(warnings)})
+            prompt_id = str(uuid.uuid4())
+            valid, error, outputs, node_errors = await execution.validate_prompt(prompt_id, graph, None)
+            if not valid:
+                return web.json_response({'error': error, 'node_errors': node_errors}, status=400)
+            extra = json.loads(row['extra_data']) if row.get('extra_data') else {}
+            extra.pop('client_id', None)
+            instance = PromptServer.instance
+            number = instance.number
+            instance.number += 1
+            instance.prompt_queue.put((number, prompt_id, graph, extra, outputs, {}))
+            return web.json_response({'ok': True, 'prompt_id': prompt_id, 'warnings': warnings})
+        except Exception as error:
+            logging.exception('PersistentQueue history rerun failed')
+            return web.json_response({'error': str(error)}, status=400)
+
     # _generate_thumbnails_from_outputs removed in favor of ThumbnailService
+
+    async def _api_restart(self, request: web.Request) -> web.Response:
+        import ipaddress
+        import os
+        import sys
+        from server import PromptServer
+        try:
+            local = ipaddress.ip_address(request.remote or '').is_loopback
+        except ValueError:
+            local = False
+        origin = request.headers.get('Origin')
+        if not local or request.content_type != 'application/json' or (origin and origin != f'{request.scheme}://{request.host}'):
+            return web.json_response({'error': 'Restart requires a local same-origin request.'}, status=403)
+        queue = PromptServer.instance.prompt_queue
+        with queue.mutex:
+            if queue.queue or queue.currently_running:
+                return web.json_response({'error': 'The queue is active.'}, status=409)
+        def restart_if_idle():
+            with queue.mutex:
+                if queue.queue or queue.currently_running:
+                    logging.warning('PersistentQueue cancelled restart because a job arrived.')
+                    return
+                logging.info('PersistentQueue restarting ComfyUI with the current command line.')
+                os.execv(sys.executable, [sys.executable, *sys.orig_argv[1:]])
+        asyncio.get_running_loop().call_later(1, restart_if_idle)
+        return web.json_response({'ok': True})
+
+    async def _api_memory(self, request: web.Request) -> web.Response:
+        from server import PromptServer
+        body = await request.json()
+        mode = body.get('mode')
+        if mode not in ('vram', 'ram', 'both'):
+            return web.json_response({'error': 'Invalid memory mode'}, status=400)
+        queue = PromptServer.instance.prompt_queue
+        # The worker handles these flags between jobs. Preserve any stronger
+        # request already waiting for the worker.
+        with queue.mutex:
+            flags = queue.get_flags(reset=False)
+            unload = mode in ('vram', 'both') or bool(flags.get('unload_models', flags.get('free_memory', False)))
+            free = mode in ('ram', 'both') or bool(flags.get('free_memory'))
+            queue.set_flag('unload_models', unload)
+            queue.set_flag('free_memory', free)
+        return web.json_response({'ok': True, 'deferred': True})
 
     async def _api_pause(self, request: web.Request) -> web.Response:
         self.pause_queue()
@@ -641,12 +769,6 @@ class PersistentQueueManager:
                     if present:
                         continue
 
-                    # Persist to DB (if not already)
-                    try:
-                        self.db.add_job(pid, workflow, priority=int(item.get('priority') or 0))
-                    except Exception:
-                        pass
-
                     # Validate normalized prompt for execution
                     try:
                         prompt = workflow
@@ -675,12 +797,7 @@ class PersistentQueueManager:
                         number = max_num + 1
                         max_num = number
                         extra_data = {}
-                        q.queue.append((number, pid, prompt, extra_data, outputs_to_execute))
-                        heapq.heapify(q.queue)
-                        try:
-                            q.server.queue_updated()
-                        except Exception:
-                            pass
+                        q.put((number, pid, prompt, extra_data, outputs_to_execute, {}))
                     appended.append(pid)
                 except Exception:
                     continue
@@ -696,14 +813,39 @@ class PersistentQueueManager:
             prompt_ids: List[str] = body.get("prompt_ids", [])
             q = PromptServer.instance.prompt_queue
             for pid in prompt_ids:
-                self.db.remove_job(pid)
-                def match(item):
-                    return item[1] == pid
-                q.delete_queue_item(match)
+                with q.mutex:
+                    row = self.db.get_job(pid)
+                    if row and row.get('status') == 'running':
+                        continue
+                    q.delete_queue_item(lambda item: str(item[1]) == str(pid))
+                    self._on_job_removed(pid)
+                    self.db.remove_job(pid)
             return web.json_response({"ok": True})
         except Exception as e:
             logging.warning(f"PersistentQueue delete failed: {e}")
             return web.json_response({"ok": False, "error": str(e)}, status=400)
+
+    async def _api_retry_held(self, request: web.Request) -> web.Response:
+        import execution
+        from server import PromptServer
+        body = await request.json()
+        row = self.db.get_job(str(body.get('prompt_id', '')))
+        if not row or row.get('status') != 'interrupted':
+            return web.json_response({'error': 'Held job not found'}, status=404)
+        if row.get('has_sensitive'):
+            return web.json_response({'error': 'This job used sensitive runtime inputs that were not stored. Open and resubmit the workflow.'}, status=400)
+        prompt = json.loads(row['workflow'])
+        valid, error, outputs, node_errors = await execution.validate_prompt(row['prompt_id'], prompt, None)
+        if not valid:
+            return web.json_response({'error': error, 'node_errors': node_errors}, status=400)
+        instance = PromptServer.instance
+        number = instance.number
+        instance.number += 1
+        extra = json.loads(row['extra_data']) if row.get('extra_data') else {}
+        # Existing snapshots must remain in place for this held job.
+        self.db.record_accepted((number, row['prompt_id'], prompt, extra, outputs, {}))
+        instance.prompt_queue.put((number, row['prompt_id'], prompt, extra, outputs, {}))
+        return web.json_response({'ok': True})
 
     async def _api_rename(self, request: web.Request) -> web.Response:
         try:
@@ -778,11 +920,9 @@ class PersistentQueueManager:
                         number = server_instance.number
                         server_instance.number += 1
                         extra_data = {}
-                        item = (number, prompt_id, prompt, extra_data, outputs_to_execute)
+                        item = (number, prompt_id, prompt, extra_data, outputs_to_execute, {})
                         # Insert this new item at end for now; reorder shortly
-                        with q.mutex:
-                            q.queue.append(item)
-                            heapq.heapify(q.queue)
+                        q.put(item)
                         executed_ids.append(prompt_id)
                     else:
                         logging.warning(f"PersistentQueue: Invalid prompt {prompt_id}: {err}")
@@ -823,7 +963,7 @@ class PersistentQueueManager:
             
             for pid in prompt_ids:
                 try:
-                    q.delete(pid)
+                    q.delete_queue_item(lambda item: str(item[1]) == str(pid))
                     self.db.update_job_status(pid, 'cancelled')
                     skipped_ids.append(pid)
                 except Exception:
@@ -866,13 +1006,14 @@ class PersistentQueueManager:
                 if pid in selected_set:
                     idx = pos_map.get(pid, 0)
                     new_num = new_num_start + idx
-                    new_items.append((new_num, old[1], prompt, old[3], old[4]))
+                    new_items.append((new_num, old[1], prompt, *old[3:]))
                 else:
                     # Keep existing number to preserve original order
-                    new_items.append((old[0], old[1], prompt, old[3], old[4]))
+                    new_items.append((old[0], old[1], prompt, *old[3:]))
 
             q.queue = new_items
             heapq.heapify(q.queue)
+            self.db.save_queue_order(q.queue)
             q.server.queue_updated()
             try:
                 # Nudge workers to pick up newly promoted items immediately

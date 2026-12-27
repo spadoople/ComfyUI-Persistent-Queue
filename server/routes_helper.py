@@ -14,6 +14,8 @@ class RoutesHelper:
             web.get('/api/pqueue/export', manager._api_export_queue),
             web.post('/api/pqueue/import', manager._api_import_queue),
             web.get('/api/pqueue/history', manager._api_get_history),
+            web.delete('/api/pqueue/history/{history_id:\\d+}', manager._api_delete_history),
+            web.post('/api/pqueue/history/{history_id:\\d+}/rerun', manager._api_rerun_history),
             web.get('/api/pqueue/history/thumb/{history_id:\\d+}', manager._api_get_history_thumb),
             web.get('/api/pqueue/preview', manager._api_preview_image),
             web.post('/api/pqueue/pause', manager._api_pause),
@@ -24,6 +26,9 @@ class RoutesHelper:
             web.patch('/api/pqueue/rename', manager._api_rename),
             web.post('/api/pqueue/run-selected', manager._api_run_selected),
             web.post('/api/pqueue/skip-selected', manager._api_skip_selected),
+            web.post('/api/pqueue/held/retry', manager._api_retry_held),
+            web.post('/api/pqueue/memory', manager._api_memory),
+            web.post('/api/pqueue/restart', manager._api_restart),
         ]
         self.app.add_routes(routes)
 

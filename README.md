@@ -1,5 +1,35 @@
 ### ComfyUI Persistent Queue
 
+This fork adds detailed job cards, reference preservation, crash recovery, and
+SickOllie metadata support. The upstream project is
+[co5dt/ComfyUI-Persistent-Queue](https://github.com/co5dt/ComfyUI-Persistent-Queue).
+
+#### Queue and history in this fork
+
+- Open **Persistent Queue** from the left sidebar. Expand a card for configured
+  prompts, models, LoRAs, seeds, references, and warnings. Completed jobs show
+  captured actual values when the executing nodes provide them.
+- Search history by workflow, prompt, model, LoRA, or input filename. Filter by
+  status and date. Deleting a record keeps its output files.
+- **Repeat choices** attempts to apply captured SickOllie values. **Fresh choices**
+  submits the original configuration. Review warnings before submitting when
+  values or reference files are missing. **Open workflow** loads the saved
+  editable canvas when available.
+- Static Load Image and Identity Studio references are copied while queued.
+  Full copies are removed after completion or deletion. History retains the
+  thumbnail, original path, and checksum. A changed or missing original is
+  reported on rerun. Linked or unsupported references may require manual review.
+- The queue remembers its pause state and order. A job interrupted by a server
+  crash is held for review. Other pending jobs can proceed. Jobs requiring
+  sensitive runtime values must be resubmitted manually because those values
+  are never persisted.
+- **Resources and memory** shows live system usage and offers RAM, VRAM, and
+  combined clearing. Requests are processed by ComfyUI between jobs. The canvas
+  **Restart ComfyUI** entry is local-only and refuses an active queue. Save the
+  canvas before restarting.
+
+Run the tests from the extension directory with `python -m unittest discover -s tests`.
+
 A simple, friendly way to make your ComfyUI job queue survive restarts and crashes. It remembers what you’ve queued, saves finished jobs (with thumbnails), and adds a clean UI panel to pause/resume, reorder, rename, and manage your queue and history.
 
 This extension does not add new nodes to your graph. It integrates with ComfyUI’s queue and UI directly.

@@ -29,6 +29,47 @@
         card.appendChild(header);
         card.appendChild(meta);
         card.appendChild(thumbs);
+        card.appendChild(UI.jobDetails(row.details, `history:${row.id}`));
+        const info = UI.parseJobDetails(row.details);
+        for (const ref of info.references || []) {
+            if (ref.thumbnail) card.appendChild(UI.el('img', {class: 'pqueue-reference-thumb', src: ref.thumbnail, alt: ref.path || 'Reference image'}));
+        }
+        const actions = UI.el('div', {class: 'pqueue-history-actions'});
+        const rerun = async (mode) => {
+            const url = `/api/pqueue/history/${row.id}/rerun`;
+            const send = async body => {
+                const response = await fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+                const data = await response.json();
+                if (!response.ok) throw new Error(typeof data.error === 'string' ? data.error : JSON.stringify(data.error));
+                return data;
+            };
+            try {
+                const preview = await send({mode, preview:true});
+                if (preview.warnings?.length && !window.confirm(`Some details may differ:\n\n${preview.warnings.join('\n')}\n\nQueue this job anyway?`)) return;
+                await send({mode, confirm_incomplete:true});
+                if (window.refresh) await window.refresh({force:true});
+            } catch (error) { window.alert(`Could not queue the job: ${error.message}`); }
+        };
+        actions.appendChild(UI.button({text:'Repeat choices', onClick:() => rerun('actual')}));
+        actions.appendChild(UI.button({text:'Fresh choices', onClick:() => rerun('fresh')}));
+        actions.appendChild(UI.button({text:'Open workflow', onClick:async () => {
+            try {
+                const extra = typeof row.extra_data === 'string' ? JSON.parse(row.extra_data) : row.extra_data;
+                const workflow = extra?.extra_pnginfo?.workflow;
+                if (!workflow) { window.alert('The editable workflow was not saved for this history entry.'); return; }
+                if (!window.confirm('Open this workflow on the current canvas? Save any current changes first.')) return;
+                const {app} = await import('/scripts/app.js');
+                await app.loadGraphData(workflow);
+            } catch (error) { window.alert(`Could not open workflow: ${error.message}`); }
+        }}));
+        actions.appendChild(UI.button({text:'Delete record', onClick:async () => {
+            if (!window.confirm('Delete this history record? Generated output files will be kept.')) return;
+            const response = await fetch(`/api/pqueue/history/${row.id}`, {method:'DELETE'});
+            if (!response.ok) { window.alert('Could not delete history record.'); return; }
+            card.remove();
+            await window.refresh({force:true});
+        }}));
+        card.appendChild(actions);
         return card;
     };
 
@@ -158,6 +199,38 @@
 
     UI.renderHistory = function renderHistory() {
         const grid = UI.el("div", { class: "pqueue-history" });
+        const search = UI.el('input', {type: 'search', placeholder: 'Search prompt, model, LoRA, input or workflow', 'aria-label': 'Search job history'});
+        search.value = state.historyPaging?.params?.q || '';
+        const resetHistory = () => {
+            state.dom.historyGrid?.querySelectorAll('.pqueue-history-card, .pqueue-empty').forEach(node => node.remove());
+            state.history = [];
+            state.historyIds = new Set();
+            state.historyPaging.nextCursor = null;
+            state.historyPaging.hasMore = true;
+        };
+        let searchTimer;
+        search.addEventListener('input', () => {
+            clearTimeout(searchTimer);
+            searchTimer = setTimeout(() => {
+                state.historyPaging.params.q = search.value.trim();
+                delete state.historyPaging.params.cursor_id;
+                delete state.historyPaging.params.cursor_value;
+                resetHistory();
+                window.refresh({force: true});
+            }, 350);
+        });
+        const status = UI.el('select', {'aria-label': 'Filter history status'});
+        for (const [value, label] of [['', 'All statuses'], ['success', 'Success'], ['error', 'Failed'], ['interrupted', 'Interrupted']]) {
+            status.appendChild(UI.el('option', {value, text: label}));
+        }
+        status.value = state.historyPaging?.params?.status || '';
+        status.addEventListener('change', () => {
+            state.historyPaging.params.status = status.value;
+            delete state.historyPaging.params.cursor_id;
+            delete state.historyPaging.params.cursor_value;
+            resetHistory();
+            window.refresh({force: true});
+        });
         state.dom.historyGrid = grid;
         if (!state.history.length) {
             grid.appendChild(UI.emptyState({
@@ -177,7 +250,7 @@
         const subtitle = [base, range].filter(Boolean).join(' • ');
 
         // Collapsible card structure
-        const bodyInner = grid;
+        const bodyInner = UI.el('div', {}, [search, status, grid]);
         const body = UI.el("div", { class: "pqueue-card__body" }, [bodyInner]);
         try {
             body.style.overflow = 'hidden';
