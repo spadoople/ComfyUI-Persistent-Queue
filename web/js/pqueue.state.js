@@ -24,6 +24,8 @@
         },
         historyTotal: null,
         historyIds: new Set(),
+        selectedHistory: new Set(),
+        historyRevision: 0,
         historyPaging: {
             isLoading: false,
             hasMore: true,

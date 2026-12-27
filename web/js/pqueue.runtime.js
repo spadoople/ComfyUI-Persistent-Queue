@@ -13,11 +13,12 @@
         UI.updateToolbarStatus();
         try {
             const historyParams = {...(state.historyPaging?.params || { sort_by: 'id', sort_dir: 'desc', limit: 60 })};
+            const historyRevision = state.historyRevision;
             const [queue, paged] = await Promise.all([
                 API.getQueue(),
                 API.getHistoryPaginated(historyParams)
             ]);
-            if (JSON.stringify(historyParams) !== JSON.stringify(state.historyPaging?.params || {})) return;
+            if (historyRevision !== state.historyRevision || JSON.stringify(historyParams) !== JSON.stringify(state.historyPaging?.params || {})) return;
             state.paused = !!queue.paused;
             const dedupByPid = (arr) => {
                 try {

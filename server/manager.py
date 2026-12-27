@@ -536,6 +536,23 @@ class PersistentQueueManager:
         )
         return web.json_response(result)
 
+    async def _api_history_ids(self, request: web.Request) -> web.Response:
+        q = request.rel_url.query
+        try:
+            filters = {key: q.get(key) or None for key in ('status', 'q', 'since', 'until')}
+            for key in ('min_duration', 'max_duration'):
+                filters[key] = float(q[key]) if q.get(key) else None
+            return web.json_response({'ids': self.db.history_ids(**filters)})
+        except (ValueError, TypeError):
+            return web.json_response({'error': 'Invalid history filter'}, status=400)
+
+    async def _api_delete_history_many(self, request: web.Request) -> web.Response:
+        body = await request.json()
+        ids = body.get('ids') if isinstance(body, dict) else None
+        if not isinstance(ids, list) or len(ids) > 100000 or any(type(i) is not int or i < 1 for i in ids):
+            return web.json_response({'error': 'Expected a list of positive history IDs'}, status=400)
+        return web.json_response({'ok': True, 'deleted': self.db.delete_history_many(ids)})
+
     async def _api_delete_history(self, request: web.Request) -> web.Response:
         history_id = int(request.match_info['history_id'])
         return web.json_response({'ok': self.db.delete_history(history_id)})

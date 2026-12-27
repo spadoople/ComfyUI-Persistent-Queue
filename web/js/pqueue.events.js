@@ -630,6 +630,7 @@
             params.since = toLocalStart(state.filters.historySince, state.filters.historySinceTime) || undefined;
             params.until = toLocalEnd(state.filters.historyUntil, state.filters.historyUntilTime) || undefined;
             state.historyPaging.params = params;
+            UI.resetHistoryRecords();
 
             const grid = state.dom.historyGrid;
             const sentinel = state.dom.historySentinel;

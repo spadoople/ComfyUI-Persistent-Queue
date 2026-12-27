@@ -351,6 +351,45 @@ class QueueDatabase:
             conn.execute('DELETE FROM history_thumbs WHERE history_id=?', (history_id,))
             return conn.execute('DELETE FROM job_history WHERE id=?', (history_id,)).rowcount > 0
 
+    def delete_history_many(self, ids):
+        """Delete only the requested history records and their cached thumbnails."""
+        ids = list(dict.fromkeys(ids))
+        deleted = 0
+        with self._get_conn() as conn:
+            for start in range(0, len(ids), 500):
+                batch = ids[start:start + 500]
+                marks = ','.join('?' for _ in batch)
+                conn.execute(f'DELETE FROM history_thumbs WHERE history_id IN ({marks})', batch)
+                deleted += conn.execute(f'DELETE FROM job_history WHERE id IN ({marks})', batch).rowcount
+        return deleted
+
+    @staticmethod
+    def _history_filter(status=None, q=None, since=None, until=None, min_duration=None, max_duration=None):
+        clauses, params = [], []
+        if status:
+            clauses.append('LOWER(status) = LOWER(?)')
+            params.append(status)
+        if since:
+            clauses.append('(completed_at >= ? OR (completed_at IS NULL AND created_at >= ?))')
+            params.extend([since, since])
+        if until:
+            clauses.append('(completed_at <= ? OR (completed_at IS NULL AND created_at <= ?))')
+            params.extend([until, until])
+        for value, operator in ((min_duration, '>='), (max_duration, '<=')):
+            if value is not None:
+                clauses.append(f'duration_seconds {operator} ?')
+                params.append(float(value))
+        if q:
+            clauses.append('(prompt_id LIKE ? OR workflow LIKE ? OR outputs LIKE ? OR details LIKE ? OR extra_data LIKE ?)')
+            params.extend([f'%{q}%'] * 5)
+        return clauses, params
+
+    def history_ids(self, **filters):
+        clauses, params = self._history_filter(**filters)
+        where = ' WHERE ' + ' AND '.join(clauses) if clauses else ''
+        with self._get_conn() as conn:
+            return [row['id'] for row in conn.execute('SELECT id FROM job_history' + where, params)]
+
     def list_history_paginated(
         self,
         *,
@@ -384,33 +423,9 @@ class QueueDatabase:
             sort_dir = "desc"
         dir_op = ">" if sort_dir == "asc" else "<"
 
-        where_clauses: List[str] = []
-        params: List[Any] = []
-
-        if status:
-            where_clauses.append("LOWER(status) = LOWER(?)")
-            params.append(status)
-
-        # Time range filters apply to completed_at when available, else created_at
-        # For simplicity, filter both columns when provided
-        if since:
-            where_clauses.append("(completed_at >= ? OR (completed_at IS NULL AND created_at >= ?))")
-            params.extend([since, since])
-        if until:
-            where_clauses.append("(completed_at <= ? OR (completed_at IS NULL AND created_at <= ?))")
-            params.extend([until, until])
-
-        if min_duration is not None:
-            where_clauses.append("duration_seconds >= ?")
-            params.append(float(min_duration))
-        if max_duration is not None:
-            where_clauses.append("duration_seconds <= ?")
-            params.append(float(max_duration))
-
-        if q:
-            like = f"%{q}%"
-            where_clauses.append("(prompt_id LIKE ? OR workflow LIKE ? OR outputs LIKE ? OR details LIKE ? OR extra_data LIKE ?)")
-            params.extend([like, like, like, like, like])
+        where_clauses, params = self._history_filter(
+            status=status, q=q, since=since, until=until,
+            min_duration=min_duration, max_duration=max_duration)
 
         # Preserve filter-only clauses/params for total count BEFORE adding keyset cursor params
         filter_only_clauses = list(where_clauses)

@@ -14,6 +14,8 @@ class RoutesHelper:
             web.get('/api/pqueue/export', manager._api_export_queue),
             web.post('/api/pqueue/import', manager._api_import_queue),
             web.get('/api/pqueue/history', manager._api_get_history),
+            web.get('/api/pqueue/history/ids', manager._api_history_ids),
+            web.post('/api/pqueue/history/delete', manager._api_delete_history_many),
             web.delete('/api/pqueue/history/{history_id:\\d+}', manager._api_delete_history),
             web.post('/api/pqueue/history/{history_id:\\d+}/rerun', manager._api_rerun_history),
             web.get('/api/pqueue/history/thumb/{history_id:\\d+}', manager._api_get_history_thumb),

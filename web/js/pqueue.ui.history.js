@@ -22,6 +22,13 @@
         attrs["data-key"] = String(ms);
         attrs["data-key2"] = String(idPart);
         const card = UI.el("article", attrs);
+        const select = UI.el('input', {type:'checkbox', 'aria-label': `Select history record ${row.id}`});
+        select.checked = state.selectedHistory.has(row.id);
+        select.addEventListener('change', () => {
+            if (select.checked) state.selectedHistory.add(row.id); else state.selectedHistory.delete(row.id);
+            UI.updateHistorySelection();
+        });
+        card.appendChild(select);
         const header = UI.el("div", { class: "pqueue-history-card__header" }, [UI.statusBadge(row.status || "success"), UI.el("span", { class: "pqueue-history-card__time", text: row.completed_at ? Format.relative(row.completed_at) : Format.relative(row.created_at) })]);
         const fileLabel = UI.historyPrimaryFilename(row);
         const meta = UI.el("div", { class: "pqueue-history-card__meta" }, [UI.el("span", { class: "pqueue-code", text: fileLabel }), UI.el("span", { class: "pqueue-history-card__duration", text: Format.duration(Number(row.duration_seconds)) || "—" })]);
@@ -66,7 +73,7 @@
             if (!window.confirm('Delete this history record? Generated output files will be kept.')) return;
             const response = await fetch(`/api/pqueue/history/${row.id}`, {method:'DELETE'});
             if (!response.ok) { window.alert('Could not delete history record.'); return; }
-            card.remove();
+            UI.resetHistoryRecords();
             await window.refresh({force:true});
         }}));
         card.appendChild(actions);
@@ -197,17 +204,97 @@
         }
     };
 
+    UI.updateHistorySelection = function updateHistorySelection() {
+        const selected = state.selectedHistory;
+        const controls = state.dom.historySelection;
+        if (!controls) return;
+        const count = selected.size;
+        controls.all.checked = count > 0 && count === state.historyTotal;
+        controls.all.indeterminate = count > 0 && !controls.all.checked;
+        controls.remove.disabled = count === 0;
+        controls.remove.textContent = `Delete selected (${count})`;
+        state.dom.historyGrid?.querySelectorAll('.pqueue-history-card').forEach(card => {
+            const input = card.querySelector('input[type=checkbox]');
+            if (input) input.checked = selected.has(Number(card.dataset.id));
+        });
+    };
+
+    UI.resetHistoryRecords = function resetHistoryRecords() {
+        state.historyRevision++;
+        state.selectedHistory.clear();
+        state.dom.historyGrid?.querySelectorAll('.pqueue-history-card, .pqueue-empty').forEach(node => node.remove());
+        state.history = [];
+        state.historyIds = new Set();
+        state.historyPaging.nextCursor = null;
+        state.historyPaging.hasMore = true;
+        UI.updateHistorySelection();
+    };
+
     UI.renderHistory = function renderHistory() {
         const grid = UI.el("div", { class: "pqueue-history" });
         const search = UI.el('input', {type: 'search', placeholder: 'Search prompt, model, LoRA, input or workflow', 'aria-label': 'Search job history'});
         search.value = state.historyPaging?.params?.q || '';
         const resetHistory = () => {
-            state.dom.historyGrid?.querySelectorAll('.pqueue-history-card, .pqueue-empty').forEach(node => node.remove());
-            state.history = [];
-            state.historyIds = new Set();
-            state.historyPaging.nextCursor = null;
-            state.historyPaging.hasMore = true;
+            UI.resetHistoryRecords();
         };
+        const all = UI.el('input', {type:'checkbox', 'aria-label':'Select all matching history'});
+        const remove = UI.button({text:'Delete selected (0)'});
+        remove.disabled = true;
+        state.dom.historySelection = {all, remove};
+        all.addEventListener('change', async () => {
+            if (!all.checked) { state.selectedHistory.clear(); UI.updateHistorySelection(); return; }
+            const revision = state.historyRevision;
+            all.disabled = true;
+            try {
+                const params = new URLSearchParams();
+                for (const key of ['q','status','since','until','min_duration','max_duration']) {
+                    const value = state.historyPaging.params[key];
+                    if (value != null && value !== '') params.set(key, value);
+                }
+                const response = await fetch(`/api/pqueue/history/ids?${params}`);
+                let data;
+                if ([404, 405].includes(response.status)) {
+                    // Older running servers can still select across every page.
+                    const ids = [];
+                    params.set('sort_by', 'id'); params.set('sort_dir', 'desc'); params.set('limit', '500');
+                    while (true) {
+                        const page = await fetch(`/api/pqueue/history?${params}`);
+                        if (!page.ok) throw new Error('Could not select history');
+                        const result = await page.json();
+                        ids.push(...(result.history || []).map(row => row.id));
+                        if (!result.has_more || !result.next_cursor) break;
+                        params.set('cursor_id', result.next_cursor.id);
+                    }
+                    data = {ids};
+                } else {
+                    if (!response.ok) throw new Error('Could not select history');
+                    data = await response.json();
+                }
+                if (revision === state.historyRevision) state.selectedHistory = new Set(data.ids);
+            } catch (error) { window.alert(error.message); }
+            finally { all.disabled = false; UI.updateHistorySelection(); }
+        });
+        remove.addEventListener('click', async () => {
+            const ids = [...state.selectedHistory];
+            if (!ids.length || !window.confirm(`Delete ${ids.length} history records? Output files will be kept.`)) return;
+            remove.disabled = true;
+            try {
+                const response = await fetch('/api/pqueue/history/delete', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ids})});
+                if ([404, 405].includes(response.status)) {
+                    // Fall back to the existing single-record endpoint until restart.
+                    let failed = 0;
+                    for (let i = 0; i < ids.length; i += 8) {
+                        const results = await Promise.allSettled(ids.slice(i, i + 8).map(id => fetch(`/api/pqueue/history/${id}`, {method:'DELETE'})));
+                        failed += results.filter(r => r.status !== 'fulfilled' || !r.value.ok).length;
+                    }
+                    if (failed) window.alert(`${failed} records could not be deleted. Refresh to review.`);
+                } else if (!response.ok) throw new Error('Could not delete selected history');
+                UI.resetHistoryRecords();
+                await window.refresh({force:true});
+            } catch (error) { window.alert(error.message); }
+            finally { UI.updateHistorySelection(); }
+        });
+        const selection = UI.el('div', {class:'pqueue-history-actions'}, [UI.el('label', {}, [all, document.createTextNode(' Select all matching')]), remove]);
         let searchTimer;
         search.addEventListener('input', () => {
             clearTimeout(searchTimer);
@@ -250,7 +337,7 @@
         const subtitle = [base, range].filter(Boolean).join(' • ');
 
         // Collapsible card structure
-        const bodyInner = UI.el('div', {}, [search, status, grid]);
+        const bodyInner = UI.el('div', {}, [search, status, selection, grid]);
         const body = UI.el("div", { class: "pqueue-card__body" }, [bodyInner]);
         try {
             body.style.overflow = 'hidden';
@@ -446,6 +533,7 @@
             state.historyPaging.hasMore = !!paged?.has_more || state.historyPaging.hasMore;
             if (!state.historyPaging.hasMore && sentinel) sentinel.style.display = 'none';
             try { UI.ensureThumbObserver(); } catch (err) { /* noop */ }
+            UI.updateHistorySelection();
         } catch (err) { /* noop */ }
     };
 
@@ -498,6 +586,7 @@
                 } catch (err) { /* noop */ }
             });
             try { UI.ensureThumbObserver(); } catch (err) { /* noop */ }
+            UI.updateHistorySelection();
         } catch (err) { /* noop */ }
     };
 

@@ -116,6 +116,19 @@ class QueueLifecycleTests(unittest.TestCase):
         self.assertEqual(json.loads(row['workflow']), graph)
         self.assertEqual(row['display_name'], 'My workflow')
 
+    def test_bulk_history_selection_and_deletion(self):
+        output = pathlib.Path(self.tmp.name) / 'keep.png'
+        output.write_bytes(b'keep')
+        first = self.db.add_history('one', {}, {'images': [{'filename': 'keep.png'}]}, 'success', details={'prompts': ['red']})
+        second = self.db.add_history('two', {}, {}, 'error', details={'prompts': ['blue']})
+        third = self.db.add_history('three', {}, {}, 'success', details={'prompts': ['red']})
+        ids = self.db.history_ids(status='success', q='red')
+        self.assertEqual(set(ids), {first, third})
+        self.assertEqual(self.db.list_history_paginated(status='success', q='red')['total'], len(ids))
+        self.assertEqual(self.db.delete_history_many(ids + [first]), 2)
+        self.assertIsNotNone(self.db.get_history(second))
+        self.assertTrue(output.exists())
+
     def test_identity_reference_snapshot_respects_linked_override(self):
         from PIL import Image
         root = pathlib.Path(self.tmp.name)
